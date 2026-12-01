@@ -1,31 +1,14 @@
-# Local environment
-.env
-.env.*
-!.env.example
+models/
+bin/
 .venv/
 venv/
-env/
-
-# Runtime data and caches
 cache/
 tmp/
 outputs/
-gradio_cached_examples/
+.env
 *.log
-*.py.orig
-
-# Python
 __pycache__/
 *.py[cod]
-*.pyd
 .pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.ipynb_checkpoints/
-
-# Editors and OS
-.vscode/
-.idea/
+node_modules/
 .DS_Store
-Thumbs.db
-desktop.ini

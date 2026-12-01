@@ -1,20 +1,5 @@
-# Common Python dependencies. Installing PyTorch is platform-specific and is
-# handled by scripts/install.ps1 or scripts/install.sh:
-#   CUDA: https://download.pytorch.org/whl/cu128
-#   XPU:  https://download.pytorch.org/whl/xpu
-#   CPU:  https://download.pytorch.org/whl/cpu
-transformers==4.46.3
-tokenizers==0.20.3
-safetensors==0.8.0
-pillow==11.3.0
-einops==0.8.2
-addict==2.4.0
-easydict==1.14
-accelerate==1.16.0
-requests==2.34.2
-huggingface_hub==0.36.0
-gradio==5.49.1
-torchao==0.18.0
-optimum-quanto==0.2.7
-tqdm
-numpy
+gradio>=4.0
+pillow>=10.0
+requests
+vtracer
+huggingface_hub

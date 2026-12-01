@@ -1,0 +1,11 @@
+# Optional PyTorch backend. Install the variant matching your platform:
+#   CUDA:  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+#   XPU:   pip install torch torchvision --index-url https://download.pytorch.org/whl/xpu
+#   CPU:   pip install torch torchvision
+torch
+torchvision
+transformers>=4.46
+tokenizers
+safetensors
+accelerate
+einops

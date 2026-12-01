@@ -1,303 +1,297 @@
-"""Idempotent remote-code patcher for baidu/Unlimited-SVG.
+r"""Symlink-safe, idempotent, cross-backend patcher for baidu/Unlimited-SVG remote code.
 
-The patcher works on a model snapshot and, when present, the Transformers
-dynamic-module cache. It adds SDPA support and device-neutral vision handoff
-hooks. CUDA users keep native CUDA calls; XPU/CPU users get device rewrites.
+Safety contract (unit-tested in scripts/verify.py):
+  * NEVER writes through a symlink: if the snapshot file is a symlink into
+    cache blobs, we backup, unlink(), and write a standalone file at the
+    snapshot path. The blob bytes stay byte-identical.
+  * Writes land via tempfile + os.replace, so hard links are broken too.
+  * A '<name>.py.orig' backup of the ORIGINAL text is kept next to the file.
+  * Idempotent: re-running produces no further changes.
 
-Every modified .py file receives a one-time .py.orig backup. Re-running the
-patcher is a no-op.
+Patches applied:
+  1. CUDA-only device calls -> selected backend (xpu/cuda/cpu).
+  2. SDPA enablement (mha_* branch) for the decoder.
+  3. Vision device/dtype handoff hooks (2048px CPU offload capable).
+  4. SAM rel-pos row-chunked SDPA (fixes the 16384x16384 attn_bias OOM at 2048px,
+     with CORRECT global rel-pos indices - the "blinds" bug fix).
+  5. MoE single-token decode fast path (USVG_MOE_DISABLE_FAST=1 to disable).
 """
 from __future__ import annotations
 
-import argparse
-import json
 import os
-import re
-import sys
-from dataclasses import dataclass, field
 from pathlib import Path
 
-SKIP_DIRS = {".git", "__pycache__", ".mypy_cache", ".pytest_cache"}
-HELPER_MARKER = "# [Unlimited-SVG-Studio] vision device helpers"
-DEFAULT_DEVICE = "auto"
+SKIP_DIRS = {".git", "__pycache__"}
 
 
-@dataclass
-class PatchStats:
-    files_scanned: int = 0
-    files_changed: int = 0
-    backups_created: int = 0
-    skipped: bool = False
-    roots: list[str] = field(default_factory=list)
-
-    def add(self, other: "PatchStats") -> None:
-        self.files_scanned += other.files_scanned
-        self.files_changed += other.files_changed
-        self.backups_created += other.backups_created
-        self.skipped = self.skipped or other.skipped
-        self.roots.extend(other.roots)
-
-    def as_dict(self) -> dict:
-        return {
-            "files_scanned": self.files_scanned,
-            "files_changed": self.files_changed,
-            "backups_created": self.backups_created,
-            "skipped": self.skipped,
-            "roots": self.roots,
-        }
+def _device_replacements(device: str):
+    if device == "xpu":
+        return [
+            ('.cuda()', '.to("xpu")'),
+            ('torch.autocast("cuda"', 'torch.autocast("xpu"'),
+            ("torch.autocast('cuda'", "torch.autocast('xpu'"),
+            ('torch.cuda', 'torch.xpu'),
+            ('device="cuda"', 'device="xpu"'),
+            ("device='cuda'", "device='xpu'"),
+        ]
+    if device == "cpu":
+        return [
+            ('.cuda()', '.to("cpu")'),
+            ('torch.autocast("cuda"', 'torch.autocast("cpu"'),
+            ("torch.autocast('cuda'", "torch.autocast('cpu'"),
+            ('device="cuda"', 'device="cpu"'),
+            ("device='cuda'", "device='cpu'"),
+            ("torch.cuda.empty_cache()", "pass  # patch_remote(cpu): no-op cache clear"),
+            ("torch.cuda", "torch.cpu"),
+        ]
+    return []  # cuda: original code already targets cuda
 
 
-def resolve_target_device(target_device: str = "auto") -> str:
-    value = (target_device or "auto").strip().lower()
-    if value != "auto":
-        if value not in {"cuda", "xpu", "cpu"}:
-            raise ValueError(f"Unsupported target device: {target_device!r}")
-        return value
-    try:
-        import torch
-    except Exception:
-        return "cpu"
-    if torch.cuda.is_available():
-        return "cuda"
-    xpu = getattr(torch, "xpu", None)
-    if xpu is not None and xpu.is_available():
-        return "xpu"
-    return "cpu"
-
-
-def _backup_once(path: Path, original: str) -> bool:
+def _safe_write(path: Path, new_text: str, original_text: str) -> None:
+    """Backup, break symlink/hardlink, write standalone file."""
     backup = path.with_name(path.name + ".orig")
-    if backup.exists():
+    if not backup.exists():
+        backup.write_text(original_text, encoding="utf-8", newline="")
+    if path.is_symlink():
+        path.unlink()
+    tmp = path.with_name(path.name + ".patchtmp")
+    tmp.write_text(new_text, encoding="utf-8", newline="")
+    os.replace(tmp, path)
+
+
+SDPA_EDITS = (
+    # _supports_sdpa marker
+    (
+        "class UnlimitedSVGForCausalLM(DeepseekV2ForCausalLM):\n\n    config_class = UnlimitedSVGConfig",
+        "class UnlimitedSVGForCausalLM(DeepseekV2ForCausalLM):\n\n    _supports_sdpa = True\n    config_class = UnlimitedSVGConfig",
+    ),
+    (
+        "from transformers.models.llama.modeling_llama import (\n    LlamaAttention,\n    # LlamaFlashAttention2\n)",
+        "from transformers.models.llama.modeling_llama import (\n    LlamaAttention,\n    LlamaSdpaAttention,\n    # LlamaFlashAttention2\n)",
+    ),
+    (
+        '"mha_eager": LlamaAttention,',
+        '"mha_eager": LlamaAttention,\n    "mha_sdpa": LlamaSdpaAttention,',
+    ),
+)
+
+VISION_EDITS = (
+    (
+        "patches = image[0]\n                image_ori = image[1]",
+        'patches = image[0].to(getattr(self, "_vision_device", "{dev}"), dtype=getattr(self, "_vision_dtype", None))\n'
+        '                image_ori = image[1].to(getattr(self, "_vision_device", "{dev}"), dtype=getattr(self, "_vision_dtype", None))',
+    ),
+    (
+        'images_crop.to("{dev}")',
+        'images_crop.to(getattr(self, "_vision_device", "{dev}"))',
+    ),
+    (
+        'images_ori.to("{dev}")',
+        'images_ori.to(getattr(self, "_vision_device", "{dev}"))',
+    ),
+    (
+        "global_features = self.projector(global_features)",
+        'global_features = self.projector(global_features).to(getattr(self, "_vision_device", "{dev}"), dtype=getattr(self, "_vision_dtype", None))',
+    ),
+    (
+        "local_features = self.projector(local_features)",
+        'local_features = self.projector(local_features).to(getattr(self, "_vision_device", "{dev}"), dtype=getattr(self, "_vision_dtype", None))',
+    ),
+)
+
+SAM_CHUNKED_FORWARD = (
+    "        if self.use_rel_pos:\n"
+    "            import os as _os\n"
+    "            _cr = max(1, int(_os.environ.get('USVG_SAM_CHUNK_ROWS', '4')))\n"
+    "            if H * W > 4096:\n"
+    "                x = _sam_relpos_rowchunk_attention(q, k, v, self.rel_pos_h, self.rel_pos_w, B, self.num_heads, H, W, _cr)\n"
+    "            else:\n"
+    "                rel_h, rel_w = add_decomposed_rel_pos(q.reshape(B * self.num_heads, H * W, -1), self.rel_pos_h, self.rel_pos_w, (H, W), (H, W))\n"
+    "                rel_h = rel_h.view(B, self.num_heads, rel_h.size(1), rel_h.size(2), rel_h.size(3))\n"
+    "                rel_w = rel_w.view(B, self.num_heads, rel_w.size(1), rel_w.size(2), rel_w.size(3))\n"
+    "                attn_bias = (rel_h + rel_w).view(B, self.num_heads, rel_h.size(2), rel_h.size(3) * rel_w.size(4))\n"
+    "                x = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)\n"
+)
+
+SAM_OLD_BLOCK = (
+    "        if self.use_rel_pos:\n"
+    "            rel_h = rel_h.view(B, self.num_heads, rel_h.size(1), rel_h.size(2), rel_h.size(3))\n"
+    "            rel_w = rel_w.view(B, self.num_heads, rel_w.size(1), rel_w.size(2), rel_w.size(3))\n"
+    "            attn_bias = (rel_h + rel_w).view(B, self.num_heads, rel_h.size(2), rel_h.size(3) * rel_w.size(4))\n"
+    "            x = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)\n"
+    "            # x = _attention_rel_h_rel_w(q, k, v, rel_h, rel_w)\n"
+)
+
+SAM_CHUNK_HELPER = '''
+
+def _sam_relpos_rowchunk_attention(q, k, v, rel_pos_h, rel_pos_w, B, num_heads, H, W, chunk_rows):
+    """Memory-bounded SAM attention with CORRECT global rel-pos indices.
+
+    Chunked query rows are a contiguous SLICE of the sequence, not a
+    downsample: rel_h/rel_w are computed ONCE from the FULL q with global
+    indices (identical to the full attn_bias path) then sliced per chunk.
+    """
+    import os as _os
+    BN = B * num_heads
+    C = q.size(-1)
+    q_flat = q.reshape(BN, H * W, C)
+    k_flat = k.reshape(BN, H * W, C)
+    v_flat = v.reshape(BN, H * W, C)
+    rel_h, rel_w = add_decomposed_rel_pos(q_flat, rel_pos_h, rel_pos_w, (H, W), (H, W))
+    use_mm = _os.environ.get('USVG_SAM_MATMUL', '0') == '1'
+    k_t = k_flat.transpose(-2, -1).contiguous() if use_mm else None
+    scale = float(C) ** -0.5
+    out = torch.empty_like(q_flat)
+    cr = chunk_rows
+    attempts = 0
+    while True:
+        try:
+            for r0 in range(0, H, cr):
+                r1 = min(r0 + cr, H)
+                q_chunk = q_flat[:, r0 * W: r1 * W].contiguous()
+                bias_c = (rel_h[:, r0 * W: r1 * W] + rel_w[:, r0 * W: r1 * W]).reshape(
+                    BN, (r1 - r0) * W, H * W).contiguous()
+                if use_mm:
+                    scores = torch.matmul(q_chunk * scale, k_t)
+                    scores.add_(bias_c)
+                    attn = torch.softmax(scores.float(), dim=-1).to(q_chunk.dtype)
+                    out[:, r0 * W: r1 * W] = torch.matmul(attn, v_flat)
+                    del scores, attn
+                else:
+                    out[:, r0 * W: r1 * W] = torch.nn.functional.scaled_dot_product_attention(
+                        q_chunk, k_flat, v_flat, attn_mask=bias_c)
+                del q_chunk, bias_c
+            return out.view(B, num_heads, H * W, C)
+        except RuntimeError as _e:
+            attempts += 1
+            if attempts >= 3 or cr <= 1:
+                raise
+            if "OUT_OF_RESOURCES" in str(_e) or "out of memory" in str(_e).lower():
+                try:
+                    getattr(torch, __USVG_DEV__).empty_cache()
+                except Exception:
+                    pass
+                cr = max(1, cr // 2)
+            else:
+                raise
+
+'''
+
+MOE_OLD = (
+    "    @torch.no_grad()\n"
+    "    def moe_infer(self, x, topk_ids, topk_weight):\n"
+    "        cnts = topk_ids.new_zeros((topk_ids.shape[0], len(self.experts)))\n"
+)
+MOE_NEW = (
+    "    @torch.no_grad()\n"
+    "    def moe_infer(self, x, topk_ids, topk_weight):\n"
+    "        # decode fast path: single token - run selected experts directly\n"
+    "        import os as _os\n"
+    "        if x.shape[0] == 1 and self.ep_size == 1 and _os.environ.get('USVG_MOE_DISABLE_FAST', '0') != '1':\n"
+    "            ids = topk_ids.reshape(-1).tolist()\n"
+    "            ws = topk_weight.reshape(-1).tolist()\n"
+    "            y = None\n"
+    "            for e_i, w_j in zip(ids, ws):\n"
+    "                o = self.experts[e_i](x)\n"
+    "                y = o * w_j if y is None else y + o * w_j\n"
+    "            return y\n"
+    "        cnts = topk_ids.new_zeros((topk_ids.shape[0], len(self.experts)))\n"
+)
+
+
+def _text_patch_file(path: Path, device: str) -> bool:
+    """Device/SDPA/vision edits for one file."""
+    try:
+        original = path.read_text(encoding="utf-8")
+    except Exception:
         return False
-    backup.write_text(original, encoding="utf-8")
+    text = original
+    for old, new in _device_replacements(device):
+        text = text.replace(old, new)
+    for old, new in SDPA_EDITS:
+        if old not in text:
+            continue
+        if "mha_sdpa" in new or "_supports_sdpa" in new:
+            if new in text:
+                continue
+        text = text.replace(old, new, 1)
+    for old, new in VISION_EDITS:
+        new_dev = new.replace("{dev}", device)
+        old_dev = old.replace("{dev}", device)
+        if old_dev in text and new_dev not in text:
+            text = text.replace(old_dev, new_dev)
+    if text != original:
+        _safe_write(path, text, original)
+        return True
+    return False
+
+
+def patch_moe_fast(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception:
+        return False
+    if "decode fast path" in text:
+        return False
+    if MOE_OLD not in text:
+        return False
+    _safe_write(path, text.replace(MOE_OLD, MOE_NEW), text)
     return True
 
 
-def _patch_device_literals(text: str, target_device: str) -> str:
-    if target_device == "cuda":
-        return text
-    target = target_device
-    replacements = [
-        (".cuda()", f'.to("{target}")'),
-        ('torch.autocast("cuda"', f'torch.autocast("{target}"'),
-        ("torch.autocast('cuda'", f"torch.autocast('{target}'"),
-        ('device="cuda"', f'device="{target}"'),
-        ("device='cuda'", f"device='{target}'"),
-        ('"cuda:"', f'"{target}:"'),
-        ("'cuda:'", f"'{target}:'"),
-    ]
-    if target_device == "xpu":
-        replacements.append(("torch.cuda", "torch.xpu"))
-    for old, new in replacements:
-        text = text.replace(old, new)
-    return text
-
-
-def _patch_sdpa_decoder(text: str) -> str:
-    if "class UnlimitedSVGForCausalLM" in text and "_supports_sdpa" not in text:
-        text = re.sub(
-            r"(class\s+UnlimitedSVGForCausalLM\s*\([^)]*\)\s*:\s*\n)",
-            r"\1\n    _supports_sdpa = True\n",
-            text,
-            count=1,
-        )
-
-    if "LlamaSdpaAttention" not in text:
-        text = re.sub(
-            r"(from\s+transformers\.models\.llama\.modeling_llama\s+import\s*\(\s*\n\s*LlamaAttention\s*,\s*\n)",
-            r"\1    LlamaSdpaAttention,\n",
-            text,
-            count=1,
-        )
-
-    if '"mha_sdpa"' not in text:
-        text = re.sub(
-            r'(^[ \t]*[\'"]mha_eager[\'"]\s*:\s*LlamaAttention\s*,\s*$)',
-            lambda m: m.group(1) + '\n    "mha_sdpa": LlamaSdpaAttention,',
-            text,
-            count=1,
-            flags=re.MULTILINE,
-        )
-    return text
-
-
-def _helper_block(default_device: str) -> str:
-    return f"""
-
-{HELPER_MARKER}
-def _usvg_studio_owner_device(owner, default="{default_device}"):
-    value = getattr(owner, "_vision_device", None)
-    if value is None and hasattr(owner, "model"):
-        value = getattr(owner.model, "_vision_device", None)
-    return value or default
-
-
-def _usvg_studio_owner_dtype(owner, default):
-    value = getattr(owner, "_vision_dtype", None)
-    if value is None and hasattr(owner, "model"):
-        value = getattr(owner.model, "_vision_dtype", None)
-    return value or default
-"""
-
-
-def _ensure_helpers(text: str, default_device: str) -> str:
-    if HELPER_MARKER in text:
-        return text
-    if "UnlimitedSVGModel" not in text and "UnlimitedSVGForCausalLM" not in text:
-        return text
-    return text.rstrip() + _helper_block(default_device)
-
-
-def _patch_vision_hooks(text: str, default_device: str) -> str:
-    # Original vision pack: inject dtype-aware device movement without naming a backend.
-    pair = re.compile(
-        r"^(?P<indent>[ \t]*)patches = image\[0\]\s*\n"
-        r"(?P=indent)image_ori = image\[1\]",
-        re.MULTILINE,
-    )
-    text = pair.sub(
-        lambda m: (
-            f'{m.group("indent")}patches = image[0].to(_usvg_studio_owner_device(self, "{default_device}"), '
-            'dtype=_usvg_studio_owner_dtype(self, torch.bfloat16))\n'
-            f'{m.group("indent")}image_ori = image[1].to(_usvg_studio_owner_device(self, "{default_device}"), '
-            'dtype=_usvg_studio_owner_dtype(self, torch.bfloat16))'
-        ),
-        text,
-        count=1,
-    )
-
-    # Original projector calls: keep the result on the active vision device.
-    for name in ("global_features", "local_features"):
-        pattern = re.compile(
-            rf"^(?P<indent>[ \t]*){name} = self\.projector\({name}\)(?!\.)",
-            re.MULTILINE,
-        )
-        text = pattern.sub(
-            lambda m: (
-                f'{m.group("indent")}{name} = self.projector({name}).to('
-                f'_usvg_studio_owner_device(self, "{default_device}"), '
-                'dtype=_usvg_studio_owner_dtype(self, torch.bfloat16))'
-            ),
-            text,
-        )
-
-    # Image crops and originals moved lazily by the generate helper.
-    for obj in ("images_crop", "images_ori"):
-        text = re.sub(
-            rf"{obj}\.to\((['\"])(?:xpu|cuda)\1\)",
-            f'{obj}.to(_usvg_studio_owner_device(self, "{default_device}"))',
-            text,
-        )
-        text = re.sub(
-            rf"{obj}\.cuda\(\)",
-            f'{obj}.to(_usvg_studio_owner_device(self, "{default_device}"))',
-            text,
-        )
-
-    return _ensure_helpers(text, default_device)
-
-
-def patch_text(text: str, target_device: str = "auto") -> str:
-    target = resolve_target_device(target_device)
-    text = _patch_device_literals(text, target)
-    text = _patch_sdpa_decoder(text)
-    text = _patch_vision_hooks(text, target)
-    return text
-
-
-def patch_file(path: Path, target_device: str = "auto") -> tuple[int, bool]:
+def patch_deepencoder(path: Path, device: str = "xpu") -> bool:
     try:
-        original = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return 0, False
-    updated = patch_text(original, target_device)
-    if updated == original:
-        return 0, False
-    backup_created = _backup_once(path, original)
-    path.write_text(updated, encoding="utf-8")
-    return 1, backup_created
+        text = path.read_text(encoding="utf-8")
+    except Exception:
+        return False
+    if "_sam_relpos_rowchunk_attention" in text:
+        return False
+    if SAM_OLD_BLOCK not in text:
+        return False
+    helper = SAM_CHUNK_HELPER.replace("__USVG_DEV__", repr(device))
+    new_text = text.replace(SAM_OLD_BLOCK, SAM_CHUNKED_FORWARD)
+    anchor = "def add_decomposed_rel_pos("
+    new_text = new_text.replace(anchor, helper + "\n\n" + anchor, 1)
+    _safe_write(path, new_text, text)
+    return True
 
 
-def patch_tree(root: Path, target_device: str = "auto") -> PatchStats:
-    target = resolve_target_device(target_device)
-    stats = PatchStats(roots=[str(root)])
-    if not root.exists() or not root.is_dir():
-        return stats
-    for path in sorted(root.rglob("*.py")):
-        if any(part in SKIP_DIRS for part in path.parts):
-            continue
-        stats.files_scanned += 1
-        changed, backup = patch_file(path, target)
-        stats.files_changed += changed
-        stats.backups_created += int(backup)
-    return stats
-
-
-def patch_model(
-    model_path: str | Path,
-    target_device: str = "auto",
-    hf_home: str | Path | None = None,
-    skip: bool = False,
-) -> PatchStats:
-    if skip:
-        return PatchStats(skipped=True, roots=[str(model_path)])
-    target = resolve_target_device(target_device)
-    total = PatchStats()
-    total.add(patch_tree(Path(model_path), target))
-
-    if hf_home:
-        modules = Path(hf_home) / "modules" / "transformers_modules"
-        if modules.exists() and modules.resolve() != Path(model_path).resolve():
-            total.add(patch_tree(modules, target))
-    return total
-
-
-def _iter_cuda_references(root: Path) -> list[str]:
-    refs: list[str] = []
-    if not root.exists():
-        return refs
-    pattern = re.compile(r"\.cuda\(|torch\.cuda|device\s*=\s*['\"]cuda")
+def patch_tree(root: str | Path, device: str = "xpu") -> dict:
+    """Patch every .py under a HF snapshot root (and the dynamic modules cache).
+    Returns counters dict. Idempotent."""
+    root = Path(root)
+    stats = {"files": 0, "moe": 0, "sam": 0}
     for path in root.rglob("*.py"):
         if any(part in SKIP_DIRS for part in path.parts):
             continue
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            text = path.read_text(encoding="utf-8")
         except Exception:
             continue
-        for number, line in enumerate(lines, 1):
-            if pattern.search(line):
-                refs.append(f"{path.relative_to(root)}:{number}: {line.strip()}")
-    return refs
+        if "_sam_relpos_rowchunk_attention" in text and "decode fast path" in text:
+            continue  # fully patched already
+        changed = _text_patch_file(path, device)
+        if "class DeepseekV2MoE" in text or "def moe_infer" in text:
+            if patch_moe_fast(path):
+                stats["moe"] += 1
+                changed = True
+        if "def add_decomposed_rel_pos(" in text and SAM_OLD_BLOCK in text:
+            if patch_deepencoder(path, device):
+                stats["sam"] += 1
+                changed = True
+        if changed:
+            stats["files"] += 1
+    return stats
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Patch baidu/Unlimited-SVG remote code")
-    parser.add_argument("--model-path", help="Local model snapshot directory")
-    parser.add_argument("--model-id", default=os.getenv("USVG_MODEL_ID", "baidu/Unlimited-SVG"))
-    parser.add_argument("--target-device", default=os.getenv("USVG_DEVICE", "auto"))
-    parser.add_argument("--hf-home", default=os.getenv("HF_HOME"))
-    parser.add_argument("--skip", action="store_true", help="Skip all writes")
-    args = parser.parse_args(argv)
-    if args.skip or os.getenv("USVG_SKIP_REMOTE_PATCH", "0").lower() in {"1", "true", "yes"}:
-        print(json.dumps({"skipped": True}, ensure_ascii=False))
+def audit_visual_sdpa(root: str | Path) -> int:
+    root = Path(root)
+    occurrences = 0
+    if not root.exists():
         return 0
-    if args.model_path:
-        model_path = Path(args.model_path)
-    else:
-        from huggingface_hub import snapshot_download
-        model_path = Path(snapshot_download(args.model_id))
-    stats = patch_model(model_path, args.target_device, args.hf_home)
-    payload = stats.as_dict()
-    payload["model_path"] = str(model_path)
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
-    if resolve_target_device(args.target_device) != "cuda":
-        leftovers = _iter_cuda_references(Path(model_path))
-        if leftovers:
-            print("Remaining active CUDA references:", file=sys.stderr)
-            print(chr(10).join(leftovers), file=sys.stderr)
-            return 1
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    for path in root.rglob("*.py"):
+        try:
+            occurrences += path.read_text(encoding="utf-8").count("scaled_dot_product_attention")
+        except Exception:
+            continue
+    return occurrences
