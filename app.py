@@ -12,6 +12,7 @@ import os
 import time
 
 import gradio as gr
+from PIL import Image
 
 import config
 import svg_live
@@ -24,9 +25,27 @@ ENGINES = {
     "llamacpp": LlamaCppEngine(),
 }
 
+import atexit
+atexit.register(lambda: ENGINES["llamacpp"].unload())  # no orphan llama-server on graceful exit
+
 
 def _esc(s):
     return html.escape(s or "")
+
+
+def _normalize_input(image):
+    """gradio hands a PIL.Image for type="pil"; flatten alpha onto white and
+    save a deterministic RGB PNG so every engine gets an identical path input."""
+    if isinstance(image, str):
+        return image
+    if image is None:
+        return None
+    img = image.convert("RGBA")
+    bg = Image.new("RGB", img.size, (255, 255, 255))
+    bg.paste(img, mask=img.split()[3])
+    path = config.TMP_DIR / ("upload_" + str(int(time.time() * 1000)) + ".png")
+    bg.save(path, format="PNG")
+    return str(path)
 
 
 def generate_flow(
@@ -41,11 +60,14 @@ def generate_flow(
     if image is None:
         yield "", "❌ 请先上传图片", ""
         return
+    image = _normalize_input(image)
+    if not image:
+        yield "", "❌ 图片预处理失败", ""
+        return
     engine = ENGINES[engine_name]
     cfg = GenConfig(
         max_tokens=int(max_tokens),
         temperature=float(temperature),
-        ngram_repeat=int(ngram),
         speculative=bool(speculative),
     )
     t0 = time.time()
@@ -93,7 +115,9 @@ def generate_flow(
         yield live_html, "❌ 未生成有效 SVG（" + engine_name + "）", "".join(acc)[-2000:]
         return
     try:
-        svg_text = svg_live.postprocess_svg(svg_text)
+        processed = svg_live.postprocess_svg(svg_text)
+        # svg_live.postprocess_svg returns (svg, before, after, removed, w, h)
+        svg_text = processed[0] if isinstance(processed, tuple) else processed
     except Exception:
         pass
     n_path = svg_live.count_visible_elements(svg_text)
@@ -127,7 +151,9 @@ with gr.Blocks(title="Unlimited-SVG Studio") as demo:
     gr.Markdown("# 🎨 Unlimited-SVG Studio\n位图 → 矢量 SVG：vtracer 即时描摹 / llama.cpp GGUF")
     with gr.Row():
         with gr.Column(scale=4):
-            image_in = gr.Image(label="输入图片", type="filepath", image_mode="RGBA")
+            # type="pil": gradio 5.49 re-encodes filepath inputs with the ORIGINAL
+            # file suffix (jpg + RGBA -> OSError); pil hands us the image directly
+            image_in = gr.Image(label="输入图片", type="pil", image_mode="RGBA")
             engine = gr.Radio(["vtracer", "llamacpp"], value="llamacpp", label="引擎")
             with gr.Accordion("采样参数", open=False):
                 temp_sl = gr.Slider(0.0, 1.0, step=0.05, value=0.0,
