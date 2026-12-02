@@ -16,9 +16,9 @@ import urllib.request
 
 from .base import BaseSVGEngine, GenConfig, StreamEvent
 
-try:  # portable paths when run inside the studio repo
-    from .. import config
-except Exception:  # standalone use
+try:  # studio repo layout: repo root is on sys.path (app.py / verify.py / scripts)
+    import config
+except Exception:  # standalone use without the studio config module
     config = None
 
 
@@ -102,41 +102,29 @@ class LlamaCppEngine(BaseSVGEngine):
             self.load()
         img = self._b64(image_path)
         prompt = "SVG:"
-        spec = bool(cfg.speculative)
-        if self.mode == "external":
-            req = {
-                "model": _cfg("OPENAI_MODEL", "") or "x",
-                "messages": [{"role": "user", "content": [
-                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + img}},
-                    {"type": "text", "text": prompt},
-                ]}],
-                "max_tokens": cfg.max_tokens,
-                "temperature": cfg.temperature,
-                "top_p": cfg.top_p,
-                "stream": True,
-            }
-            path = "/v1/chat/completions"
-            if spec:
-                req.update(self._spec_params())
-        else:
-            req = {
-                "prompt": prompt,
-                "image_data": [{"data": img, "id": 1}],
-                "n_predict": cfg.max_tokens,
-                "temperature": cfg.temperature,
-                "top_p": cfg.top_p,
-                "stream": True,
-                "cache_prompt": True,
-                "samplers": ["dry", "top_k", "top_p", "temp"],
-                "dry_multiplier": cfg.dry_multiplier,
-                "dry_base": cfg.dry_base,
-                "dry_allowed_length": cfg.dry_allowed_length,
-                "dry_penalty_last_n": cfg.dry_penalty_last_n,
-            }
-            if spec:
-                req.update(self._spec_params())
-            path = "/completion"
-        yield from self._stream(req, path)
+        # Path A (/v1/chat/completions + image_url) is the only route that
+        # expands vision tokens on current llama.cpp builds (verified b12774).
+        # The legacy /completion + image_data route sends a text-only prompt.
+        req = {
+            "model": _cfg("OPENAI_MODEL", "") or "x",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + img}},
+                {"type": "text", "text": prompt},
+            ]}],
+            "max_tokens": cfg.max_tokens,
+            "temperature": cfg.temperature,
+            "top_p": cfg.top_p,
+            "stream": True,
+            "cache_prompt": True,
+            "samplers": ["dry", "top_k", "top_p", "temp"],
+            "dry_multiplier": cfg.dry_multiplier,
+            "dry_base": cfg.dry_base,
+            "dry_allowed_length": cfg.dry_allowed_length,
+            "dry_penalty_last_n": cfg.dry_penalty_last_n,
+        }
+        if bool(cfg.speculative):
+            req.update(self._spec_params())
+        yield from self._stream(req, "/v1/chat/completions")
 
     def _spec_params(self) -> dict:
         return {

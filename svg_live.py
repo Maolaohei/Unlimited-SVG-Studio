@@ -230,8 +230,8 @@ def postprocess_svg(svg_code: str, pad_info=None, img_size: int = 2048,
     """Return (processed_svg, before_bytes, after_bytes, removed_gray_count, width, height).
 
     pad_info=None keeps the native viewBox (llama.cpp / vtracer outputs);
-    pad_info=(pad_x, pad_y, content_w, content_h) crops proportionally as the
-    PyTorch pipeline does, with ratios taken against img_size."""
+    pad_info=(pad_x, pad_y, content_w, content_h) crops proportionally,
+    with ratios taken against img_size."""
     before_bytes = len(svg_code.encode("utf-8"))
     try:
         root = ET.fromstring(svg_code)

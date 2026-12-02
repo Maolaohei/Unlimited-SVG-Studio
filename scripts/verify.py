@@ -60,35 +60,19 @@ def t_privacy() -> bool:
     return check("privacy scan", not bad, f"{n} files scanned, leaks={bad[:5]}")
 
 
-def t_symlink() -> bool:
-    import patch_remote  # noqa: placed on sys.path above
-    with tempfile.TemporaryDirectory() as td:
-        tdp = Path(td)
-        real = tdp / "real.py"
-        real.write_text("A\nB\nC\n", encoding="utf-8")
-        link = tdp / "link.py"
-        try:
-            link.symlink_to(real)
-        except OSError:
-            return check("symlink safety", True, "symlink unsupported here, skipped")
-        patch_remote._safe_write(link, "X\nB\nC\n", "A\n")
-        link_ok = link.read_text(encoding="utf-8").startswith("X")
-        real_ok = real.read_text(encoding="utf-8").startswith("A")
-        return check("symlink safety", link_ok and real_ok,
-                     "link patched, real untouched" if link_ok and real_ok else "write-through detected!")
-
-
 def t_engines() -> bool:
     try:
         from engines.base import GenConfig  # noqa
         from engines.llamacpp_engine import LlamaCppEngine  # noqa
-        from engines.pytorch_engine import PyTorchEngine  # noqa
         from engines.vtracer_engine import VTracerEngine, PRESETS  # noqa
     except Exception as exc:
         return check("engines import", False, repr(exc))
     cfg = GenConfig()
     ok = cfg.max_tokens == 16384 and len(PRESETS) == 4
     return check("engines import + defaults", ok, f"max_tokens={cfg.max_tokens} presets={len(PRESETS)}")
+
+
+
 
 
 def t_svg() -> bool:
@@ -100,7 +84,7 @@ def t_svg() -> bool:
 
 
 def main() -> int:
-    results = [t_privacy(), t_symlink(), t_engines(), t_svg()]
+    results = [t_privacy(), t_engines(), t_svg()]
     print(f"\n{sum(results)}/{len(results)} PASS")
     return 0 if all(results) else 1
 

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unlimited-SVG Studio — three-engine SVG workbench.
 
-Engines: vtracer (instant CPU trace) | llama.cpp (GGUF on Vulkan) | pytorch (native XPU/CUDA/CPU).
+Engines: vtracer (instant CPU trace) | llama.cpp (GGUF on Vulkan/CUDA/CPU).
 Run: python app.py  (config in .env, see .env.example)
 """
 from __future__ import annotations
@@ -17,13 +17,11 @@ import config
 import svg_live
 from engines.base import GenConfig
 from engines.llamacpp_engine import LlamaCppEngine
-from engines.pytorch_engine import KV_ALWAYS, KV_AUTO, KV_OFF, PyTorchEngine
 from engines.vtracer_engine import VTracerEngine
 
 ENGINES = {
     "vtracer": VTracerEngine(),
     "llamacpp": LlamaCppEngine(),
-    "pytorch": PyTorchEngine(),
 }
 
 
@@ -34,12 +32,8 @@ def _esc(s):
 def generate_flow(
     image,
     engine_name,
-    size,
     temperature,
-    ngram,
     max_tokens,
-    sharpen,
-    kv_mode,
     speculative,
     progress=gr.Progress(track_tqdm=False),
 ):
@@ -59,13 +53,7 @@ def generate_flow(
     live_html = ""
     ev = None
     try:
-        if engine_name == "pytorch":
-            stream = engine.generate(
-                str(image), cfg, size=int(size), trim=True, remove_gray=True,
-                slim=True, sharpen=bool(sharpen), kv_mode=kv_mode, smart=True,
-            )
-        else:
-            stream = engine.generate(str(image), cfg)
+        stream = engine.generate(str(image), cfg)
         for ev in stream:
             if ev.kind == "token":
                 acc.append(ev.text)
@@ -136,23 +124,16 @@ def stop_flow(engine_name):
 
 
 with gr.Blocks(title="Unlimited-SVG Studio") as demo:
-    gr.Markdown("# 🎨 Unlimited-SVG Studio\n位图 → 矢量 SVG：vtracer 即时描摹 / llama.cpp GGUF / PyTorch 原生")
+    gr.Markdown("# 🎨 Unlimited-SVG Studio\n位图 → 矢量 SVG：vtracer 即时描摹 / llama.cpp GGUF")
     with gr.Row():
         with gr.Column(scale=4):
             image_in = gr.Image(label="输入图片", type="filepath", image_mode="RGBA")
-            engine = gr.Radio(["vtracer", "llamacpp", "pytorch"], value="llamacpp", label="引擎")
+            engine = gr.Radio(["vtracer", "llamacpp"], value="llamacpp", label="引擎")
             with gr.Accordion("采样参数", open=False):
-                res_radio = gr.Radio([1024, 2048], value=2048, label="分辨率档（仅 pytorch）")
                 temp_sl = gr.Slider(0.0, 1.0, step=0.05, value=0.0,
                                     label="temperature（vtracer: >0 = detail 预设）")
-                ngram_sl = gr.Slider(0, 64, step=1, value=35,
-                                     label="no_repeat_ngram（pytorch）；llama.cpp 用 DRY")
                 maxtok_sl = gr.Slider(1024, 32768, step=1024, value=16384, label="max tokens")
-                sharpen_chk = gr.Checkbox(value=True, label="细节锐化（仅 pytorch）")
-            with gr.Accordion("llama.cpp / 显存选项", open=False):
                 spec_chk = gr.Checkbox(value=False, label="ngram-map-k4v 推测解码（llama.cpp）")
-                kv_radio = gr.Radio([KV_AUTO, KV_ALWAYS, KV_OFF], value=KV_AUTO,
-                                    label="KV 量化（仅 pytorch）")
             go_btn = gr.Button("🚀 生成 SVG", variant="primary")
             stop_btn = gr.Button("⏹ 停止")
         with gr.Column(scale=6):
@@ -162,7 +143,7 @@ with gr.Blocks(title="Unlimited-SVG Studio") as demo:
 
     go_btn.click(
         generate_flow,
-        [image_in, engine, res_radio, temp_sl, ngram_sl, maxtok_sl, sharpen_chk, kv_radio, spec_chk],
+        [image_in, engine, temp_sl, maxtok_sl, spec_chk],
         [live_html, status_md, svg_out],
         concurrency_limit=1,
     )

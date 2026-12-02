@@ -38,7 +38,6 @@ OUTPUTS_DIR = _ensure_dir(ROOT / "outputs")
 
 GGUF_MODEL = os.environ.get("USVG_GGUF_MODEL", str(GGUF_DIR / "markldn" / "Unlimited-SVG-Q8_0.gguf"))
 GGUF_MMPROJ = os.environ.get("USVG_GGUF_MMPROJ", str(GGUF_DIR / "markldn" / "mmproj-Unlimited-SVG-F16.gguf"))
-HF_MODEL_ID = os.environ.get("USVG_HF_MODEL_ID", "baidu/Unlimited-SVG")
 LLAMA_HOST = os.environ.get("USVG_LLAMA_HOST", "127.0.0.1")
 LLAMA_PORT = int(os.environ.get("USVG_LLAMA_PORT", "8080"))
 OPENAI_BASE = os.environ.get("USVG_OPENAI_BASE", "")  # e.g. http://host:8080/v1

@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
 # Unlimited-SVG-Studio installer (Linux/macOS)
-# Default: lightweight (no PyTorch). --with-pytorch [cuda|xpu|cpu] adds the torch backend.
+# Engines: vtracer (pip) + llama.cpp (download GGUF models + llama-server binary, see tools/gguf/)
 set -euo pipefail
-VARIANT="cuda"; WITH=0
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --with-pytorch) WITH=1; VARIANT="${2:-cuda}"; shift ;;
-  esac; shift
-done
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mkdir -p tmp cache outputs
@@ -15,12 +9,5 @@ python3 -m venv .venv
 VP="$ROOT/.venv/bin/python"
 "$VP" -m pip install -U pip
 "$VP" -m pip install -r requirements.txt
-if [ "$WITH" = "1" ]; then
-  case "$VARIANT" in
-    cuda) "$VP" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121 ;;
-    xpu)  "$VP" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/xpu ;;
-    *)    "$VP" -m pip install torch torchvision ;;
-  esac
-  "$VP" -m pip install -r requirements-pytorch.txt
-fi
-echo "Install complete. Copy .env.example to .env, then run ./start.sh"
+echo "Install complete. Get GGUF models + llama-server per tools/gguf/model_setup.md,"
+echo "copy .env.example to .env and edit paths, then run ./start.sh"
